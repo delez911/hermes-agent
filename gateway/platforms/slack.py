@@ -325,6 +325,7 @@ class SlackAdapter(BasePlatformAdapter):
         self._handler: Optional[Any] = None
         self._bot_user_id: Optional[str] = None
         self._user_name_cache: Dict[str, str] = {}  # user_id → display name
+        self._user_is_bot_cache: Dict[str, bool] = {}
         self._socket_mode_task: Optional[asyncio.Task] = None
         # Multi-workspace support
         self._team_clients: Dict[str, Any] = {}  # team_id → WebClient
@@ -1707,6 +1708,45 @@ class SlackAdapter(BasePlatformAdapter):
             self._user_name_cache[user_id] = user_id
             return user_id
 
+    async def _is_bot_user(self, user_id: str, chat_id: str = "") -> bool:
+        """Best-effort Slack app/bot user detection backed by users.info."""
+        if not user_id:
+            return False
+        if user_id in self._user_is_bot_cache:
+            logger.debug(
+                "[Slack] bot-user cache hit user=%s is_bot=%s",
+                user_id,
+                self._user_is_bot_cache[user_id],
+            )
+            return self._user_is_bot_cache[user_id]
+
+        if not self._app:
+            return False
+
+        try:
+            client = self._get_client(chat_id) if chat_id else self._app.client
+            result = await client.users_info(user=user_id)
+            user = result.get("user", {})
+            profile = user.get("profile", {})
+            is_bot_user = bool(
+                user.get("is_bot")
+                or user.get("is_app_user")
+                or profile.get("bot_id")
+            )
+            self._user_is_bot_cache[user_id] = is_bot_user
+            logger.debug(
+                "[Slack] users.info bot classification user=%s is_bot=%s is_app_user=%s profile_bot_id=%s",
+                user_id,
+                bool(user.get("is_bot")),
+                bool(user.get("is_app_user")),
+                bool(profile.get("bot_id")),
+            )
+            return is_bot_user
+        except Exception as e:
+            logger.debug("[Slack] users.info bot check failed for %s: %s", user_id, e)
+            self._user_is_bot_cache[user_id] = False
+            return False
+
     async def send_image_file(
         self,
         chat_id: str,
@@ -2119,16 +2159,40 @@ class SlackAdapter(BasePlatformAdapter):
             if not allow_bots:
                 allow_bots = os.getenv("SLACK_ALLOW_BOTS", "none")
             allow_bots = str(allow_bots).lower().strip()
+            logger.debug(
+                "[Slack] inbound bot message user=%s channel=%s allow_bots=%s subtype=%s bot_id=%s",
+                event.get("user", ""),
+                event.get("channel", ""),
+                allow_bots,
+                event.get("subtype"),
+                bool(event.get("bot_id")),
+            )
             if allow_bots == "none":
+                logger.info(
+                    "[Slack] Dropping bot message from user=%s in channel=%s because SLACK_ALLOW_BOTS=none",
+                    event.get("user", ""),
+                    event.get("channel", ""),
+                )
                 return
             elif allow_bots == "mentions":
                 text_check = event.get("text", "")
                 if self._bot_user_id and f"<@{self._bot_user_id}>" not in text_check:
+                    logger.info(
+                        "[Slack] Dropping bot message from user=%s in channel=%s because it does not mention bot_user_id=%s",
+                        event.get("user", ""),
+                        event.get("channel", ""),
+                        self._bot_user_id,
+                    )
                     return
             # "all" falls through to process the message
             # Always ignore our own messages to prevent echo loops
             msg_user = event.get("user", "")
             if msg_user and self._bot_user_id and msg_user == self._bot_user_id:
+                logger.debug(
+                    "[Slack] Ignoring own bot message user=%s channel=%s",
+                    msg_user,
+                    event.get("channel", ""),
+                )
                 return
 
         # Ignore message edits and deletions
@@ -2601,6 +2665,22 @@ class SlackAdapter(BasePlatformAdapter):
             else:
                 msg_type = MessageType.DOCUMENT
 
+        is_bot_sender = (
+            bool(event.get("bot_id"))
+            or event.get("subtype") == "bot_message"
+            or bool(event.get("app_id"))
+            or bool(event.get("bot_profile"))
+            or await self._is_bot_user(user_id, chat_id=channel_id)
+        )
+        logger.debug(
+            "[Slack] sender classification user=%s bot=%s subtype=%s app_id=%s bot_id=%s",
+            user_id,
+            is_bot_sender,
+            event.get("subtype"),
+            bool(event.get("app_id")),
+            bool(event.get("bot_id")),
+        )
+
         # Resolve user display name (cached after first lookup)
         user_name = await self._resolve_user_name(user_id, chat_id=channel_id)
 
@@ -2612,6 +2692,7 @@ class SlackAdapter(BasePlatformAdapter):
             user_id=user_id,
             user_name=user_name,
             thread_id=thread_ts,
+            is_bot=is_bot_sender,
         )
 
         # Per-channel ephemeral prompt

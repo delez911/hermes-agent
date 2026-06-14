@@ -185,6 +185,7 @@ class GatewayAuthorizationMixin:
         }
         # Bots admitted by {PLATFORM}_ALLOW_BOTS bypass the human allowlist (#4466).
         platform_allow_bots_map = {
+            Platform.SLACK: "SLACK_ALLOW_BOTS",
             Platform.DISCORD: "DISCORD_ALLOW_BOTS",
             Platform.FEISHU: "FEISHU_ALLOW_BOTS",
         }
@@ -210,6 +211,15 @@ class GatewayAuthorizationMixin:
         if getattr(source, "is_bot", False):
             allow_bots_var = platform_allow_bots_map.get(source.platform)
             if allow_bots_var and os.getenv(allow_bots_var, "none").lower().strip() in {"mentions", "all"}:
+                from gateway.run import logger
+                logger.info(
+                    "Authorizing bot sender via %s=%s on %s for user_id=%s chat_id=%s",
+                    allow_bots_var,
+                    os.getenv(allow_bots_var, "none").lower().strip(),
+                    source.platform.value if source.platform else "",
+                    user_id,
+                    getattr(source, "chat_id", ""),
+                )
                 return True
 
         # Check pairing store (always checked, regardless of allowlists)
